@@ -38,60 +38,107 @@ Git **트리**는 한 시점의 파일 상태를 나타내는 객체다. **인�
 
 작은 자동화에서는 이 역할을 한 스크립트에 둘 수 있다. 이 저장소는 Hook의 이벤트 처리와 공통 리뷰 로직을 모듈로 나눈다. CLI 래퍼는 이벤트 없이도 같은 리뷰 함수를 직접 호출한다. CI에 연결한다면 기준·제출 리비전을 실행 시점에 넘기고, 리뷰 지적과 테스트 결과를 파이프라인 결과로 남기는 방식으로 이 구조를 적용할 수 있다.
 
-| 파일 | 맡는 일 | 주요 함수 |
-|---|---|---|
-| [deep_review_hook.py](./deep_review_hook.py) | 이벤트 수신, 턴 상태 저장, 사용자 알림과 수정 요청 반환 | `run()`, `start_review()`, `stop_review()` |
-| [review_gate.py](./review_gate.py) | Git 스냅샷, 리뷰 호출, 지적 검증, CLI 구동과 최종 검증 | `snapshot()`, `independent_review()`, `review_result()`, `gate()` |
-| [review_usage.py](./review_usage.py) | CLI 실행에 해당하는 리뷰 로그 찾기, 선택적인 사용량 집계 | `find_reviewer()`, `save_usage()` |
+| 파일 | 맡는 일 |
+|---|---|
+| [deep_review_hook.py](./deep_review_hook.py) | 이벤트 수신, 턴 상태 저장, 사용자 알림과 수정 요청 반환 |
+| [review_gate.py](./review_gate.py) | Git 스냅샷, 리뷰 호출, 지적 검증, CLI 구동과 최종 검증 |
+| [review_usage.py](./review_usage.py) | CLI 실행에 해당하는 리뷰 로그 찾기, 선택적인 사용량 집계 |
 
-## 3. 개념별 코드 설명
+## 3. 코드로 보는 자동화 단계
+
+아래 Python 예제는 각 단계의 동작을 보여 주는 실제 코드 발췌다. 앞뒤 설명에 코드에서 사용하는 값과 그 단계가 남기는 결과를 함께 적었다.
 
 ### 3.1 이벤트를 받아 작업 상태를 연결한다
 
-작업 시작과 종료, 중단은 각각 별도 프로세스에서 호출될 수 있으므로 상태를 파일에 저장한다. `main()`은 `json.load(sys.stdin)`으로 이벤트를 읽고 `run()`에 전달한다. `run()`은 사용자 프롬프트의 앞 공백과 탭을 제거한 뒤 `[심층]`으로 시작하는 일반 사용자 턴을 선택한다. `start_review()`는 계획 모드나 Git 작업 트리 외부의 요청을 건너뛰고, 참여하는 작업은 저장소 루트와 작업 직전 Git 트리를 기준으로 삼는다. [이벤트 분기](./deep_review_hook.py#L127) · [시작 상태](./deep_review_hook.py#L43)
+Codex가 보낸 JSON을 표준 입력에서 읽어 `event`로 사용한다. 이벤트가 `UserPromptSubmit`이면 사용자 요청의 앞 공백과 탭을 제거한다. `TAG`는 `[심층]`이다. 하위 에이전트에서 온 이벤트이거나 요청이 이 태그로 시작하지 않으면 빈 응답으로 끝난다. [이벤트 분기](./deep_review_hook.py#L127) · [표준 입력과 출력](./deep_review_hook.py#L162)
 
-`state_directory()`는 `session_id`와 `turn_id`를 함께 해시해 턴별 상태 디렉터리를 만든다. 최초 `status.json`의 `root`는 저장소 루트, `task`는 태그를 뺀 원래 요청, `base`는 시작 트리, `reviews`는 완료한 리뷰 수, `result`는 현재 상태다. 리뷰가 끝나면 `last_reviewed`를 추가하고, 최종 상태로 바뀌면 `status.json`에서 작업 본문을 제거한다. [상태 디렉터리](./deep_review_hook.py#L22) · [상태 종료](./deep_review_hook.py#L62) · [마지막 검토 트리](./deep_review_hook.py#L109)
+```python
+kind = event.get("hook_event_name")
+if kind == "UserPromptSubmit":
+    prompt = event.get("prompt", "").lstrip(" \t")
+    if event.get("agent_id") or not prompt.startswith(TAG):
+        return {}
+```
 
-동시 호출은 `status.lock`으로 상태 읽기와 쓰기를 조정한다. `save_state()`는 `pending.json`에 먼저 쓴 다음 `status.json`을 교체한다. 첫 `Stop`은 잠금 안에서 `pending`을 `reviewing`으로 바꾼다. 리뷰 진행 중에 들어온 `Stop`은 이 상태를 보고 바로 반환한다. 리뷰 중에는 잠금을 풀어 `Interrupt`가 `interrupted`를 기록할 수 있게 하고, 리뷰 반환 뒤 다시 잠금을 잡아 상태가 여전히 `reviewing`일 때만 결과를 저장한다. [잠금과 상태 파일 교체](./deep_review_hook.py#L30) · [종료와 중단의 상태 전이](./deep_review_hook.py#L140)
+선택된 요청은 계획 모드나 Git 작업 트리 밖의 요청을 건너뛴 뒤 저장소 루트, 태그를 뺀 원래 요청, 시작 트리, 리뷰 횟수, 진행 상태를 `status.json`에 저장한다. 세션 ID와 턴 ID를 함께 해시해서 저장 위치를 고르므로 같은 대화에서도 턴마다 상태가 분리된다. 아래에서 `path`는 `status.json`의 경로이고 `state`는 저장할 상태다. 같은 디렉터리의 임시 파일을 먼저 쓴 뒤 상태 파일을 교체하면 다른 프로세스가 쓰다 만 JSON을 읽을 가능성을 줄일 수 있다. [턴별 저장 위치와 파일 교체](./deep_review_hook.py#L22) · [시작 상태](./deep_review_hook.py#L43)
+
+```python
+temporary = path.with_name("pending.json")
+temporary.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+temporary.replace(path)
+```
+
+첫 `Stop`은 `status.lock`을 잡고 `pending`을 `reviewing`으로 바꾼다. 리뷰가 진행되는 동안 다른 `Stop`이 들어오면 현재 상태를 읽고 바로 반환한다. 리뷰 호출 중에는 잠금을 풀어 `Interrupt`가 `interrupted`를 기록할 수 있게 한다. 결과가 돌아온 뒤 상태가 여전히 `reviewing`일 때만 결과와 수정 요청을 반영한다. 성공적으로 처리한 회차의 트리는 `last_reviewed`에 남기고, 턴을 종료할 때는 상태 파일에서 원래 요청을 제거한다. [종료와 중단의 상태 전이](./deep_review_hook.py#L140) · [완료 상태와 직전 리뷰 기록](./deep_review_hook.py#L89)
 
 ### 3.2 Git으로 작업 전후의 비교 대상을 고정한다
 
-비교 기준을 작업 시작 시점에 잡으면 기존 미커밋 변경을 기준 상태에 포함할 수 있다. 작업 트리가 사용 중이면 원본 인덱스를 유지하면서 스냅샷을 만들어야 한다. `snapshot()`은 명시된 리비전이 있으면 그 트리 ID를 반환한다. 현재 상태를 찍을 때는 기존 인덱스가 있으면 복사하고, 아래 코드로 **임시 인덱스**에만 변경을 모아 Git 트리 ID를 만든다. [스냅샷 구현](./review_gate.py#L26)
+`root`는 작업 저장소 루트다. 현재 파일 상태를 비교 기준으로 삼으려면 기존 인덱스를 임시 디렉터리에 복사한 다음 해당 복사본에 `git add -A`를 실행한다. `GIT_INDEX_FILE`은 이 두 Git 명령이 사용할 인덱스 경로다. 마지막 `git write-tree`가 반환하는 트리 ID가 작업의 스냅샷이 된다. CLI에서 기준 리비전을 직접 받는 경우에는 그 리비전의 트리 ID를 사용한다. [Git 스냅샷 구현](./review_gate.py#L26)
 
 ```python
-env = dict(os.environ, GIT_INDEX_FILE=str(index))
-git(root, "-c", "core.splitIndex=false", "add", "-A", "--", ".", env=env)
-return git(root, "write-tree", env=env)
+with tempfile.TemporaryDirectory(prefix="codex-review-index-") as scratch:
+    source_index = Path(git(root, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+    index = Path(scratch) / "index"
+    if source_index.is_file():
+        shutil.copyfile(source_index, index)
+    env = dict(os.environ, GIT_INDEX_FILE=str(index))
+    git(root, "-c", "core.splitIndex=false", "add", "-A", "--", ".", env=env)
+    return git(root, "write-tree", env=env)
 ```
 
-이 스냅샷에는 추적 파일의 수정·삭제와 Git이 새로 추가할 수 있는 파일이 반영된다. 스테이징 내용과 작업 트리 내용이 다르면 캡처한 트리에는 현재 파일 내용이 들어가고, 실제 스테이징은 유지된다. 같은 작업 트리를 여러 작업이 공유하면 시작 이후의 다른 작업 변경도 함께 잡힐 수 있다. 작업별 Git 작업 트리를 사용하면 각 리뷰가 비교할 범위를 분리할 수 있다.
+추적 파일의 수정·삭제와 Git이 새로 추가할 수 있는 파일이 스냅샷에 반영된다. 작업 전에 있던 미커밋 파일도 시작 상태에 포함할 수 있고, 기존 스테이징은 보존된다. 여러 작업이 같은 작업 트리를 쓰면 그사이 다른 작업에서 바뀐 파일도 포함될 수 있다. 작업별 작업 트리를 쓰면 비교 범위를 분리할 수 있다.
 
-`review_checkout()`은 회차별 `repository/`에 원본과 같은 Git 객체 형식으로 새 저장소를 만들고, `objects/info/alternates`를 통해 원본의 Git 객체를 읽게 한다. `commit-tree`로 시작 트리 커밋을 먼저 만들고 제출 트리 커밋을 그 자식으로 만든다. 제출 커밋을 체크아웃하면 `HEAD^`가 시작점, `HEAD`가 제출본이다. 이 과정에서 생성하는 커밋은 리뷰용 저장소에만 있다. [리뷰용 체크아웃 구현](./review_gate.py#L39)
+아래에서 `base`는 작업 시작 트리, `current`는 검토할 제출 트리다. 회차별 리뷰 저장소에 시작 커밋을 만들고, `-p start`로 그 커밋을 제출 커밋의 부모로 지정한다. 이 구조로 `git diff HEAD^ HEAD`가 작업 시작점부터 제출본까지의 전체 변경을 보여 준다. 리뷰용 저장소는 원본 Git 객체를 `objects/info/alternates`를 통해 읽고, 새 커밋은 리뷰용 저장소에 쓴다. [리뷰용 체크아웃 구현](./review_gate.py#L39)
 
-### 3.3 별도 리뷰를 실행하고 결과를 찾는다
+```python
+start = git(repository, *identity, "commit-tree", base, "-m", "Workspace before the task", env=env)
+tip = git(repository, *identity, "commit-tree", current, "-p", start, "-m", "Patch to review", env=env)
+git(repository, "checkout", "--quiet", "--detach", tip, env=env)
+```
 
-`independent_review()`는 원본 저장소를 가리킬 수 있는 Git 환경 변수들을 자식 프로세스 환경에서 빼고, 고정 체크아웃에서 내장 리뷰를 실행한다. 원래 요청과 `HEAD^` 대비 `HEAD`의 변경을 검토하라는 지시를 넘긴다. 리뷰 호출은 다음 인자 구성에 회차별 출력 파일과 설정을 더해 실행한다. 실제 호출은 `-o`로 회차의 `final.txt`를 지정하고 마지막 `-`로 프롬프트를 받는다. 스크립트의 리뷰 프로세스 실행 제한은 회차당 540초다. [별도 리뷰 실행](./review_gate.py#L105)
+### 3.3 별도 리뷰를 실행하고 결과를 읽는다
+
+Python은 원본 저장소를 가리킬 수 있는 Git 환경 변수를 자식 프로세스에서 제외하고, 리뷰용 체크아웃에서 코드 리뷰를 실행한다. 프롬프트는 `HEAD^`와 `HEAD` 사이의 변경을 원래 요청과 함께 검토하라고 지시한다. 실제 호출에는 회차의 최종 메시지 경로(`-o`)와 표준 입력으로 프롬프트를 받는 인자(`-`)도 들어간다. 리뷰 프로세스 제한은 회차당 540초다. [별도 리뷰 호출](./review_gate.py#L105)
 
 ```text
 codex exec -s read-only review --disable hooks --json
 ```
 
-`invoke()`는 프롬프트와 시작 시각을 남기고 표준 출력의 CLI 이벤트를 `events.jsonl`, 표준 오류를 `stderr.txt`에 기록한다. 종료 코드가 0이고 마지막 종료 이벤트가 `turn.completed`일 때 완료로 처리한다. 그 다음 `find_reviewer()`는 부모 실행의 `thread.started`에서 스레드 ID를 얻어, 시작 시각 이후 수정된 세션 로그 중 첫 이벤트의 리뷰 출처와 부모 ID가 맞는 로그를 찾는다. 일치하는 로그가 정확히 하나여야 한다. 부모의 실행 여부와 실제 리뷰어의 판정을 연결하는 절차다. [프로세스 완료 확인](./review_gate.py#L55) · [리뷰 로그 선택](./review_usage.py#L14)
+아래에서 `cwd`는 리뷰용 체크아웃, `directory`는 회차 기록 폴더, `prompt`는 Codex에 전달할 요청이다. Python은 실행 이벤트와 오류를 별도 파일에 기록한다. 종료 코드가 0이고 마지막 종료 이벤트가 `turn.completed`일 때 실행이 완료된 것으로 본다. [프로세스 실행과 완료 확인](./review_gate.py#L55)
 
-`review_result()`는 자식 리뷰 로그의 마지막 `task_complete`에서 `last_agent_message`를 JSON으로 읽는다. 여기서 `findings` 목록과 `overall_correctness`를 얻는다. 각 지적은 제목과 설명이 문자열이고, 절대 경로를 리뷰 저장소 기준 상대 경로로 변환할 수 있으며, 줄 범위가 `1 ≤ start ≤ end`인 정수여야 한다. 현재 코드가 검사하는 위치 조건은 경로의 범위와 줄 번호의 형식이다. [결과 형식 검사](./review_gate.py#L80)
+```python
+with (directory / "events.jsonl").open("w") as events, (directory / "stderr.txt").open("w") as stderr:
+    process = subprocess.run([executable, *arguments], cwd=cwd, env=env, input=prompt, text=True,
+                             stdout=events, stderr=stderr, timeout=timeout)
+stream = list(read_events(directory / "events.jsonl"))
+terminal = [event["type"] for event in stream if event["type"] in ("turn.completed", "turn.failed")]
+if process.returncode != 0 or terminal[-1:] != ["turn.completed"]:
+    raise RuntimeError(f"Codex did not complete successfully. See {directory}")
+```
 
-`finding_priority()`는 정수 우선순위 0에서 3을 받는다. 숫자가 빠져도 제목의 `[P1]`처럼 유효한 접두사가 있으면 그 값으로 채운다. 숫자와 접두사가 어긋나거나 유효한 우선순위를 얻을 수 없으면 결과를 오류로 처리한다. 검증 후에는 `findings.json`을 저장하고, 리뷰용 체크아웃이 깨끗하며 `HEAD`의 트리가 원래 제출 트리와 일치하는지 확인한다. `stop_review()`와 `gate()`는 이어서 **원래 작업 트리**도 다시 찍어, 검토한 제출본과 같을 때 결과를 사용한다. [우선순위 처리](./review_gate.py#L69) · [리뷰 체크아웃 재확인](./review_gate.py#L122) · [원래 작업 트리 재확인](./deep_review_hook.py#L102)
+이후에는 부모의 `thread.started`에서 스레드 ID를 읽고, 자식 로그의 리뷰 출처와 부모 ID를 확인한다. 시작 시각 이후 수정된 로그 중 정확히 한 개가 맞아야 해당 리뷰 결과를 사용한다. 아래 `ending`은 그 자식 로그의 마지막 `task_complete` 이벤트에 담긴 내용이다. 여기서 지적 목록과 전체 판정을 꺼내고, 패치가 잘못됐다는 판정에 지적이 하나도 없으면 오류 처리한다. [부모와 자식 로그 연결](./review_usage.py#L14) · [결과 형식 검사](./review_gate.py#L80)
+
+```python
+result = json.loads(ending["last_agent_message"])
+findings = result["findings"]
+correct = result["overall_correctness"]
+if not isinstance(findings, list) or correct not in ("patch is correct", "patch is incorrect"):
+    raise ValueError("Unexpected built-in review verdict")
+if not findings and correct == "patch is incorrect":
+    raise ValueError("The reviewer marked the patch incorrect without identifying a finding")
+```
+
+각 지적은 제목과 설명이 문자열이고, 파일 경로가 리뷰 저장소 안의 상대 경로로 변환될 수 있으며, 줄 범위가 양의 정수로 시작해 끝 번호보다 크지 않아야 한다. 우선순위는 0부터 3까지 받는다. 숫자가 빠지면 제목의 `[P1]` 같은 접두사를 쓰고, 두 값이 맞지 않으면 오류가 된다. 결과를 저장한 뒤에는 리뷰용 체크아웃이 바뀌지 않았는지 확인하고, 원래 작업 트리도 다시 찍어 검토한 제출본과 같은지 확인한다. [지적 위치와 형식](./review_gate.py#L90) · [우선순위 검사](./review_gate.py#L69) · [두 작업 트리 확인](./review_gate.py#L122) · [원래 작업 트리 확인](./deep_review_hook.py#L102)
 
 ### 3.4 지적을 보고하거나 기존 세션에 수정을 요청한다
 
-자동 수정 여부를 정하는 기준은 리뷰어가 보고한 우선순위다. 두 진입점 모두 P0·P1만 수정 요청에 넣고 P2·P3은 사용자에게 보고한다. `repair_prompt()`는 지적의 상대 경로, 시작 줄, 제목과 본문을 묶어 전달한다. 구현 세션에는 지적을 재현하고 확인된 문제를 원래 작업 범위 안에서 수정한 뒤 관련 테스트를 실행하라고 요청한다. [수정 프롬프트](./review_gate.py#L131)
+`findings`는 형식과 우선순위를 확인한 지적 목록이다. Python은 P0·P1을 수정 요청에 넣고 P2·P3을 사용자에게 보고한다. 수정 요청에는 상대 경로, 시작 줄, 제목과 본문을 담는다. 구현 세션에는 문제를 재현하고 확인된 사항을 원래 작업 범위 안에서 수정한 뒤 관련 테스트를 실행하라고 요청한다. [우선순위 분기](./review_gate.py#L181) · [수정 지시 구성](./review_gate.py#L131)
 
-| 흐름 | 수정 요청과 최종 검증이 이루어지는 방식 |
-|---|---|
-| Hook의 `stop_review()` | `decision: "block"`과 수정 프롬프트를 담은 `reason`을 반환한다. 같은 회차의 P2·P3은 `systemMessage`에 담는다. 관련 테스트는 구현 세션에 요청한다. 기본 한도는 수정 요청 3회, 리뷰 4회다. |
-| CLI의 `gate()` | `codex exec resume`으로 원래 구현 세션을 이어 가고, 반환된 세션 ID가 같은지 확인한다. `--acceptance-file`을 받으면 리뷰와 수정 양쪽에 전달한다. `--check`를 지정하면 P0·P1이 남아 있지 않은 회차에서 별도 검증 명령을 실행한다. |
+```python
+urgent = [finding for finding in findings if finding["priority"] <= 1]
+report_only = [finding for finding in findings if finding["priority"] >= 2]
+```
 
-예를 들어 한 회차에서 P1과 P2가 함께 나오면 Hook 응답은 다음 형태가 된다.
+Hook은 `reason`을 다음 요청으로 전달하고 `systemMessage`를 사용자에게 보여 준다. 예를 들어 한 회차에 P1과 P2가 함께 나오면 다음과 같은 응답을 반환한다. Hook의 기본 한도는 수정 요청 3회, 리뷰 4회다. [Hook 반환값과 반복 한도](./deep_review_hook.py#L109)
 
 ```json
 {
@@ -101,7 +148,7 @@ codex exec -s read-only review --disable hooks --json
 }
 ```
 
-CLI의 `check_worktree()`는 검토한 바이너리 포함 패치를 `candidate.patch`로 저장해 검증 명령에 경로를 넘긴다. 검증 출력과 종료 코드를 기록하며, 명령 전후 트리가 일치하는지 확인한다. 이로써 리뷰한 파일과 검증한 파일이 달라졌을 때 검증 결과를 그대로 수용하는 일을 피한다. [Hook의 우선순위 분기](./deep_review_hook.py#L109) · [CLI 반복 검수와 같은 세션 재개](./review_gate.py#L162) · [별도 검증 명령](./review_gate.py#L147)
+CLI 래퍼는 `codex exec resume`에 원래 구현 세션 ID를 넘기고 반환된 ID가 같은지 확인한다. `--acceptance-file`을 받으면 수용 조건을 리뷰와 수정 양쪽에 전달한다. `--check`는 P0·P1이 남아 있지 않은 회차에 별도 검증 명령을 실행하는 옵션이다. 리뷰한 패치를 `candidate.patch`에 써서 검증 명령에 경로를 넘기고, 실행 출력과 종료 코드를 기록한다. 검증 후에는 작업 트리가 리뷰 당시와 일치하는지 확인한다. [CLI 재개와 반복 검수](./review_gate.py#L162) · [별도 검증 명령](./review_gate.py#L147)
 
 | 종료 조건 | 코드의 처리 |
 |---|---|
@@ -115,6 +162,14 @@ CLI의 `check_worktree()`는 검토한 바이너리 포함 패치를 `candidate.
 
 ### 3.5 실행 기록을 남기고 필요하면 사용량을 집계한다
 
-작업별 `status.json`에는 종료 상태가, 회차별 디렉터리에는 고정 체크아웃과 실행 근거가 남는다. 결과를 확인할 때는 `findings.json`에서 검증을 거친 판정과 지적을, `reviewer-rollout.jsonl`에서 원본 리뷰 이벤트를, `events.jsonl`과 `stderr.txt`에서 CLI 실행 여부와 오류를 본다. CLI의 별도 검증을 실행한 경우 `verification/`에서 패치와 검증 출력을 확인한다. [리뷰 결과와 원본 로그 저장](./review_gate.py#L122) · [검증 기록](./review_gate.py#L147)
+작업별 `status.json`에는 종료 상태가, 회차별 디렉터리에는 고정 체크아웃과 실행 근거가 남는다. 지적과 판정은 `findings.json`, 원본 리뷰 이벤트는 `reviewer-rollout.jsonl`, 프로세스 이벤트와 오류는 `events.jsonl`과 `stderr.txt`에서 확인할 수 있다. CLI의 별도 검증을 실행했다면 `verification/`에 패치와 검증 출력이 남는다. [리뷰 결과와 원본 로그 저장](./review_gate.py#L122) · [검증 기록](./review_gate.py#L147)
 
-`review_usage.py`의 `find_reviewer()`는 필수 리뷰 경로에서 공통으로 사용한다. 별도 진입점인 `save_usage()`는 같은 로그에서 모델과 추론 강도, 누적 토큰, 단일 요청의 최대 입력을 읽어 `usage.json`을 만든다. 비용은 코드에 정의된 모델 및 토큰 조건에 맞을 때만 추정하며, 그 밖의 경우 `estimated_usd`는 `null`이다. Hook과 CLI에서 리뷰할 때 이 비용 집계는 자동 실행되지 않는다. [사용량 집계 구현](./review_usage.py#L38)
+사용량 집계는 별도로 실행한다. 아래 `events`는 자식 리뷰 로그의 이벤트 목록이다. 마지막 누적 사용량과 회차에서 가장 큰 단일 요청의 입력 토큰 수를 뽑는다. 여기에 모델과 추론 강도를 함께 담아 `usage.json`을 만든다. 비용은 코드에 정의된 모델 및 토큰 조건에서만 추정하고, 그 밖의 경우 `estimated_usd`에 `null`을 기록한다. [사용량 집계 구현](./review_usage.py#L38)
+
+```python
+counts = [event["payload"]["info"] for event in events
+          if event["type"] == "event_msg" and event["payload"]["type"] == "token_count"
+          and event["payload"].get("info")]
+usage = counts[-1]["total_token_usage"]
+max_input = max(count["last_token_usage"]["input_tokens"] for count in counts if count["last_token_usage"])
+```
